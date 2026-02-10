@@ -1,238 +1,174 @@
 """
-엑셀 파일 파싱을 위한 도구 함수 모음.
+엑셀 파일 파싱을 위한 도구 함수.
 
-documents/ 디렉토리에 배치된 .xlsx 파일을 읽고, 검색하고, 요약하는 기능을 제공한다.
+documents/ 디렉토리의 모든 엑셀 파일을 파싱하여 구조화된 마크다운으로 변환한다.
+openpyxl(신규 xlsx)과 xlrd(구형 xls/OLE2) 모두 지원.
 """
 
+import datetime
 from pathlib import Path
 
+import olefile
+import xlrd
 from openpyxl import load_workbook
 
 DOCUMENTS_DIR = Path(__file__).parent.parent.parent / "documents"
 
 
-def _validate_filename(file_name: str) -> Path:
-    """파일명에 경로 조작이 없는지 검증하고 전체 경로를 반환한다."""
-    if ".." in file_name or "/" in file_name or "\\" in file_name:
-        raise ValueError(f"허용되지 않는 파일명입니다: {file_name}")
-    path = DOCUMENTS_DIR / file_name
-    if not path.exists():
-        # 사용 가능한 파일 목록도 함께 제공
-        available = [
-            f.name
-            for f in DOCUMENTS_DIR.iterdir()
+def _cell_to_str(value) -> str:
+    """셀 값을 안전하게 문자열로 변환한다."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, datetime.date):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, datetime.time):
+        return value.strftime("%H:%M:%S")
+    if isinstance(value, float):
+        if value == int(value):
+            return str(int(value))
+        return str(value)
+    s = str(value)
+    # 마크다운 테이블 깨짐 방지
+    s = s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
+    return s
+
+
+def _build_md_table(headers: list[str], rows: list[list[str]]) -> str:
+    """헤더와 행 데이터로 마크다운 테이블을 생성한다."""
+    if not headers:
+        return "(빈 시트)\n"
+
+    lines = []
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+    for row in rows:
+        padded = row + [""] * (len(headers) - len(row))
+        lines.append("| " + " | ".join(padded[:len(headers)]) + " |")
+
+    return "\n".join(lines) + "\n"
+
+
+def _xlrd_cell_value(cell, workbook) -> str:
+    """xlrd 셀 값을 문자열로 변환한다. 날짜 타입도 처리."""
+    if cell.ctype == xlrd.XL_CELL_EMPTY:
+        return ""
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            dt_tuple = xlrd.xldate_as_tuple(cell.value, workbook.datemode)
+            if dt_tuple[0]:  # 날짜가 있으면
+                return f"{dt_tuple[0]:04d}-{dt_tuple[1]:02d}-{dt_tuple[2]:02d}"
+            else:  # 시간만
+                return f"{dt_tuple[3]:02d}:{dt_tuple[4]:02d}:{dt_tuple[5]:02d}"
+        except Exception:
+            return str(cell.value)
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        if cell.value == int(cell.value):
+            return str(int(cell.value))
+        return str(cell.value)
+    s = str(cell.value)
+    s = s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
+    return s
+
+
+def _parse_with_openpyxl(file_path: Path) -> list[str]:
+    """openpyxl로 xlsx 파일을 파싱하여 마크다운 조각 리스트를 반환한다."""
+    md_parts = []
+    wb = load_workbook(file_path, read_only=True, data_only=True)
+
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        rows_raw = list(ws.iter_rows(values_only=True))
+
+        md_parts.append(f"## {sheet_name}\n")
+
+        if not rows_raw:
+            md_parts.append("(빈 시트)\n")
+            continue
+
+        headers = [_cell_to_str(h) or f"column_{i}" for i, h in enumerate(rows_raw[0])]
+        data_rows = [[_cell_to_str(v) for v in row] for row in rows_raw[1:]]
+
+        md_parts.append(_build_md_table(headers, data_rows))
+        md_parts.append(f"\n> 총 {len(data_rows)}행, {len(headers)}열\n")
+
+    wb.close()
+    return md_parts
+
+
+def _parse_with_xlrd(file_path: Path) -> list[str]:
+    """xlrd로 구형 xls(OLE2) 파일을 파싱하여 마크다운 조각 리스트를 반환한다."""
+    md_parts = []
+    wb = xlrd.open_workbook(str(file_path))
+
+    for sheet_name in wb.sheet_names():
+        ws = wb.sheet_by_name(sheet_name)
+
+        md_parts.append(f"## {sheet_name}\n")
+
+        if ws.nrows == 0:
+            md_parts.append("(빈 시트)\n")
+            continue
+
+        # 헤더 (첫 행)
+        header_cells = ws.row(0)
+        headers = [_xlrd_cell_value(c, wb) or f"column_{i}" for i, c in enumerate(header_cells)]
+
+        # 데이터 행
+        data_rows = []
+        for row_idx in range(1, ws.nrows):
+            row_cells = ws.row(row_idx)
+            data_rows.append([_xlrd_cell_value(c, wb) for c in row_cells])
+
+        md_parts.append(_build_md_table(headers, data_rows))
+        md_parts.append(f"\n> 총 {len(data_rows)}행, {len(headers)}열\n")
+
+    return md_parts
+
+
+def load_all_documents() -> dict:
+    """documents/ 내 모든 엑셀 파일의 모든 시트를 파싱하여 구조화된 마크다운으로 반환한다."""
+    try:
+        if not DOCUMENTS_DIR.exists():
+            return {"markdown": "", "message": "documents/ 디렉토리가 존재하지 않습니다."}
+
+        excel_files = sorted(
+            f for f in DOCUMENTS_DIR.iterdir()
             if f.suffix.lower() in (".xlsx", ".xls") and not f.name.startswith("~")
-        ] if DOCUMENTS_DIR.exists() else []
-        raise FileNotFoundError(
-            f"파일을 찾을 수 없습니다: {file_name}. 사용 가능한 파일: {available}"
         )
-    return path
 
+        if not excel_files:
+            return {"markdown": "", "message": "documents/ 디렉토리에 엑셀 파일이 없습니다."}
 
-def list_excel_files() -> dict:
-    """documents/ 디렉토리 내 엑셀 파일(.xlsx, .xls) 목록을 반환한다."""
-    if not DOCUMENTS_DIR.exists():
-        return {"files": [], "message": "documents/ 디렉토리가 존재하지 않습니다."}
+        md_parts = []
 
-    files = [
-        f.name
-        for f in DOCUMENTS_DIR.iterdir()
-        if f.suffix.lower() in (".xlsx", ".xls") and not f.name.startswith("~")
-    ]
-    return {"files": sorted(files), "count": len(files)}
+        for file_path in excel_files:
+            md_parts.append(f"# {file_path.name}\n")
 
+            # DRM 암호화 감지
+            if olefile.isOleFile(str(file_path)):
+                ole = olefile.OleFileIO(str(file_path))
+                streams = ["/".join(s) for s in ole.listdir()]
+                ole.close()
+                if any("DRMEncrypted" in s or "EncryptedPackage" in s for s in streams):
+                    md_parts.append(
+                        "(이 파일은 Microsoft DRM(IRM)으로 암호화되어 있어 파싱할 수 없습니다. "
+                        "Excel에서 파일을 열고 IRM 보호를 해제한 후 일반 .xlsx로 다시 저장해 주세요.)\n"
+                    )
+                    continue
 
-def get_sheet_names(file_name: str) -> dict:
-    """지정된 엑셀 파일의 시트 이름 목록을 반환한다."""
-    try:
-        path = _validate_filename(file_name)
-        wb = load_workbook(path, read_only=True, data_only=True)
-        names = wb.sheetnames
-        wb.close()
-        return {"file": file_name, "sheets": names, "count": len(names)}
-    except Exception as e:
-        return {"error": str(e)}
+            # openpyxl로 시도 → 실패 시 xlrd로 재시도
+            try:
+                md_parts.extend(_parse_with_openpyxl(file_path))
+            except Exception:
+                try:
+                    md_parts.extend(_parse_with_xlrd(file_path))
+                except Exception as e:
+                    md_parts.append(f"(파싱 실패: {e})\n")
 
+        markdown = "\n".join(md_parts)
 
-def read_excel(
-    file_name: str,
-    sheet_name: str = "",
-    start_row: int = 1,
-    end_row: int = 50,
-) -> dict:
-    """엑셀 시트의 데이터를 읽어 헤더+행 dict 리스트로 반환한다.
-
-    Args:
-        file_name: 엑셀 파일명 (documents/ 기준)
-        sheet_name: 시트 이름. 비어있으면 첫 번째 시트 사용.
-        start_row: 읽기 시작 행 번호 (1-based, 헤더 행 다음부터). 기본값 1.
-        end_row: 읽기 종료 행 번호. 기본값 50. 최대 100행까지 한 번에 읽을 수 있다.
-    """
-    try:
-        path = _validate_filename(file_name)
-        wb = load_workbook(path, read_only=True, data_only=True)
-
-        if sheet_name:
-            if sheet_name not in wb.sheetnames:
-                available = wb.sheetnames
-                wb.close()
-                return {"error": f"시트 '{sheet_name}'을(를) 찾을 수 없습니다. 사용 가능한 시트: {available}"}
-            ws = wb[sheet_name]
-        else:
-            ws = wb.active
-            sheet_name = ws.title
-
-        # 최대 100행 제한
-        if end_row - start_row + 1 > 100:
-            end_row = start_row + 99
-
-        rows = list(ws.iter_rows(values_only=True))
-        wb.close()
-
-        if not rows:
-            return {"file": file_name, "sheet": sheet_name, "headers": [], "data": [], "total_rows": 0}
-
-        # 첫 행을 헤더로 사용
-        headers = [str(h) if h is not None else f"column_{i}" for i, h in enumerate(rows[0])]
-
-        # start_row/end_row는 데이터 행 기준 (헤더 제외)
-        data_rows = rows[1:]
-        total_data_rows = len(data_rows)
-
-        # 범위 조정 (1-based → 0-based)
-        s = max(start_row - 1, 0)
-        e = min(end_row, total_data_rows)
-        sliced = data_rows[s:e]
-
-        data = []
-        for row in sliced:
-            record = {}
-            for i, val in enumerate(row):
-                key = headers[i] if i < len(headers) else f"column_{i}"
-                record[key] = val
-            data.append(record)
-
-        return {
-            "file": file_name,
-            "sheet": sheet_name,
-            "headers": headers,
-            "data": data,
-            "total_data_rows": total_data_rows,
-            "returned_rows": f"{s + 1}-{e}",
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def search_excel(file_name: str, keyword: str) -> dict:
-    """엑셀 파일 전체에서 키워드를 검색하여 일치하는 셀 위치와 값을 반환한다.
-
-    Args:
-        file_name: 엑셀 파일명 (documents/ 기준)
-        keyword: 검색할 키워드 (대소문자 구분 없음)
-    """
-    try:
-        path = _validate_filename(file_name)
-        wb = load_workbook(path, read_only=True, data_only=True)
-        keyword_lower = keyword.lower()
-
-        results = []
-        for ws_name in wb.sheetnames:
-            ws = wb[ws_name]
-            for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
-                for col_idx, cell in enumerate(row, start=1):
-                    if cell is not None and keyword_lower in str(cell).lower():
-                        results.append({
-                            "sheet": ws_name,
-                            "row": row_idx,
-                            "column": col_idx,
-                            "value": str(cell),
-                        })
-                # 결과가 너무 많으면 중단
-                if len(results) >= 200:
-                    break
-            if len(results) >= 200:
-                break
-
-        wb.close()
-        return {
-            "file": file_name,
-            "keyword": keyword,
-            "matches": results,
-            "count": len(results),
-            "truncated": len(results) >= 200,
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def summarize_excel(file_name: str, sheet_name: str = "") -> dict:
-    """시트의 요약 정보를 반환한다 (행/열 수, 헤더, 숫자 컬럼 통계).
-
-    Args:
-        file_name: 엑셀 파일명 (documents/ 기준)
-        sheet_name: 시트 이름. 비어있으면 첫 번째 시트 사용.
-    """
-    try:
-        path = _validate_filename(file_name)
-        wb = load_workbook(path, read_only=True, data_only=True)
-
-        if sheet_name:
-            if sheet_name not in wb.sheetnames:
-                available = wb.sheetnames
-                wb.close()
-                return {"error": f"시트 '{sheet_name}'을(를) 찾을 수 없습니다. 사용 가능한 시트: {available}"}
-            ws = wb[sheet_name]
-        else:
-            ws = wb.active
-            sheet_name = ws.title
-
-        rows = list(ws.iter_rows(values_only=True))
-        wb.close()
-
-        if not rows:
-            return {"file": file_name, "sheet": sheet_name, "total_rows": 0, "total_columns": 0}
-
-        headers = [str(h) if h is not None else f"column_{i}" for i, h in enumerate(rows[0])]
-        data_rows = rows[1:]
-        num_cols = len(headers)
-
-        # 숫자 컬럼 통계
-        numeric_stats = {}
-        for col_idx in range(num_cols):
-            values = []
-            for row in data_rows:
-                if col_idx < len(row) and row[col_idx] is not None:
-                    try:
-                        values.append(float(row[col_idx]))
-                    except (ValueError, TypeError):
-                        pass
-            if values:
-                numeric_stats[headers[col_idx]] = {
-                    "count": len(values),
-                    "min": min(values),
-                    "max": max(values),
-                    "sum": round(sum(values), 2),
-                    "avg": round(sum(values) / len(values), 2),
-                }
-
-        # 샘플 데이터 (처음 3행)
-        sample = []
-        for row in data_rows[:3]:
-            record = {}
-            for i, val in enumerate(row):
-                key = headers[i] if i < len(headers) else f"column_{i}"
-                record[key] = val
-            sample.append(record)
-
-        return {
-            "file": file_name,
-            "sheet": sheet_name,
-            "headers": headers,
-            "total_data_rows": len(data_rows),
-            "total_columns": num_cols,
-            "numeric_column_stats": numeric_stats,
-            "sample_data": sample,
-        }
+        return {"markdown": markdown}
     except Exception as e:
         return {"error": str(e)}
